@@ -1,30 +1,35 @@
-## Reverse proxy
+# Reverse proxy
 
 Simple implementation of a configurable reverse proxy written in Go.
 
-### Features
+## Features
 
-**Routing**
+### Routing
+
 - Path-prefix routing with multiple upstreams per route
 - Hot-reload of runtime config file every 5 seconds (bootstrap-configurable) with atomic swap and zero downtime
 
-**Load balancing**
+### Load balancing
+
 - `random` (default), `round_robin`, `weighted_round_robin`, `least_connections`, `ip_hash`
 - Unhealthy hosts are automatically skipped
 
-**Health checking**
-- TCP dial per upstream on a configurable interval (default: 5 s)
+### Health checking
+
+- HTTP GET per upstream on a configurable path (default: `/`) and interval (default: 5 s); a status below 500 is healthy
 - Prometheus gauge exported per host
 
-**Forwarded headers**
+### Forwarded headers
+
 - `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` injected on every proxied request
 
-**Observability**
-- `/healthz` liveness endpoint
-- `/metrics` Prometheus endpoint
+### Observability
+
+- `/healthz` and `/metrics` on a separate admin listener (default: `:9090`)
 - Per-route request counter and latency histogram via the `prometheus` middleware
 
-**Middleware** (per-route)
+### Middleware (per-route)
+
 - `prometheus` - per-route Prometheus metrics
 - `rate_limiter` - sliding-window rate limit by client IP
 - `waf` - Web Application Firewall; blocks or logs requests matching built-in attack signatures
@@ -41,7 +46,8 @@ observe(prometheus) -> guard(rate_limiter, waf) -> authenticate(basic_auth) -> s
 
 Phase boundaries enforce the orderings that matter (observers wrap everything; rejections precede auth; auth precedes the cache; rewrite precedes the cache so the cache key reflects the rewritten path). **Within a phase your list order is preserved and a type may repeat** - For example, you control whether `headers` runs before or after `rewrite`, and you can have several `headers`/`rewrite` blocks. Custom middleware register with a phase and slot into the chain automatically.
 
-**Graceful shutdown**
+### Graceful shutdown
+
 - SIGINT/SIGTERM cancels the root context, stopping the config watcher and draining the HTTP server within 5 s
 
 ---
@@ -50,11 +56,11 @@ Phase boundaries enforce the orderings that matter (observers wrap everything; r
 
 This project uses **two configuration lifecycles**:
 
-1. **Bootstrap config (restart required)**  
-  Process wiring and startup behavior. Changes require restarting the process.
+1. **Bootstrap config (restart required)**\
+   Process wiring and startup behavior. Changes require restarting the process.
 
-2. **Runtime config (hot-reloadable YAML)**  
-  Routing and middleware behavior loaded from a configured path. Changes are applied without restart.
+2. **Runtime config (hot-reloadable YAML)**\
+   Routing and middleware behavior loaded from a configured path. Changes are applied without restart.
 
 ### Restart-required (bootstrap) settings
 
@@ -64,22 +70,28 @@ These should be provided via CLI flags / env vars and are **not** part of runtim
 - Runtime config reload interval (default: `5s`)
 - Server listen address (default: `:8080`)
 - Server read timeout (default: `10s`)
+- Admin listen address (default: `:9090`; empty disables)
+- TLS certificate and key files (set both to enable HTTPS)
 - Global logger level (`debug|info|warn|error`, default: `info`)
 - Global logger format (`text|json`, default: `text`)
 - Global logger output (`stdout|stderr|/path/to/file`, default: `stdout`)
 - Access log output (`stdout|stderr|/path/to/file`, default: `stdout`)
 - Access log format (`json` or `combined` for Apache Combined Log Format, default: `json`)
 
-Suggested env vars:
+Env vars (each has a matching CLI flag; flags win):
+
 - `RP_CONFIG_PATH`
 - `RP_CONFIG_RELOAD_INTERVAL`
 - `RP_LISTEN_ADDR`
+- `RP_ADMIN_ADDR`
+- `RP_READ_TIMEOUT`
 - `RP_LOG_LEVEL`
 - `RP_LOG_FORMAT`
 - `RP_LOG_OUTPUT`
 - `RP_ACCESS_LOG_OUTPUT`
 - `RP_ACCESS_LOG_FORMAT`
-
+- `RP_TLS_CERT`
+- `RP_TLS_KEY`
 
 ### Hot-reloadable (runtime YAML) settings
 
@@ -143,9 +155,13 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 | `rate_limiter` | `stale_client_ttl_seconds` | Eviction TTL for inactive client buckets |
 | `rate_limiter` | `trust_proxy_headers` | If `true`, derive client IP from `X-Forwarded-For`/`X-Real-IP` |
 | `rate_limiter` | `proxy_header_max_forwards` | Max XFF entries to inspect |
+| `rate_limiter` | `max_clients` | Maximum tracked clients; new clients get 429 at the cap (default: 100000) |
 | `basic_auth` | `file` | Path to credentials file (`user:bcrypt_hash` per line) |
 | `cache_control` | `duration` | Response TTL as a Go duration string (e.g. `30s`, `5m`) |
 | `cache_control` | `max_items` | Maximum number of cached responses (LRU eviction) |
+| `cache_control` | `max_body_bytes` | Largest response body to cache (default: 1 MiB) |
+| `headers` | `request`, `response` | Each takes `set` (map), `add` (map), `remove` (list) |
+| `rewrite` | `rules` | List of `match` (regex) and `replace` (may use `$1`); first match wins |
 | `prometheus` | `route` | Route label attached to all emitted metrics |
 | `waf` | `mode` | `block` to reject with 403, or `log` to warn and pass through |
 | `waf` | `rules` | Rule sets to enable: `sql_injection`, `xss`, `path_traversal`, `command_injection`; omit for all |
@@ -155,11 +171,11 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 
 ### Endpoints
 
-| Endpoint | Description |
-|----------|-------------|
-| `/*` | Proxied to upstream based on longest matching path prefix |
-| `/healthz` | Returns `200 ok` — use as a liveness probe |
-| `/metrics` | Prometheus metrics |
+| Listener | Endpoint | Description |
+|----------|----------|-------------|
+| Public (`:8080`) | route paths | Proxied to an upstream; patterns follow Go `http.ServeMux` |
+| Admin (`:9090`) | `/healthz` | `200 ok`, or `503` if the last config reload failed |
+| Admin (`:9090`) | `/metrics` | Prometheus metrics |
 
 ---
 
@@ -178,6 +194,7 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 ```bash
 make run        # go run ./... using configured bootstrap/runtime settings
 make fmt        # gofmt all Go files
+make lint       # golangci-lint run
 go test ./...
 go test -race ./...
 ```
