@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,6 +59,27 @@ func TestRegisterRoutes(t *testing.T) {
 	}
 	if _, err := registerRoutes(http.NewServeMux(), map[string]http.Handler{"no-slash": http.NotFoundHandler()}); err == nil {
 		t.Error("invalid route accepted")
+	}
+}
+
+func TestFlushThroughPrometheus(t *testing.T) {
+	wrap, cleanup, err := NewAccessLog(config.LogOutput(t.TempDir()+"/access.log"), config.AccessLogFormatJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	prom, err := middleware.Build(middleware.TypePrometheus, context.Background(), []byte("route: /x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	wrap(prom.Exec(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+		}
+	}))).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !w.Flushed {
+		t.Error("flush did not reach the client")
 	}
 }
 
@@ -134,5 +157,46 @@ func TestRejectedReload(t *testing.T) {
 	cancel()
 	if err := <-served; err != nil {
 		t.Error(err)
+	}
+}
+
+func TestAccessLogAllowsUpgradeAndFlush(t *testing.T) {
+	wrap, cleanup, err := NewAccessLog(config.LogOutput(t.TempDir()+"/access.log"), config.AccessLogFormatJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	s := httptest.NewServer(wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/flush" {
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\n\r\n")
+	})))
+	defer s.Close()
+
+	resp, err := http.Get(s.URL + "/flush")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	conn, err := net.Dial("tcp", s.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || line != "HTTP/1.1 101 Switching Protocols\r\n" {
+		t.Fatalf("status line %q, err %v", line, err)
 	}
 }
