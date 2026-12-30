@@ -159,6 +159,7 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 | `basic_auth` | `file` | Path to credentials file (`user:bcrypt_hash` per line) |
 | `cache_control` | `duration` | Response TTL as a Go duration string (e.g. `30s`, `5m`) |
 | `cache_control` | `max_items` | Maximum number of cached responses (LRU eviction) |
+| `cache_control` | `credential_headers` | Request headers that identify a user, besides `Authorization` and `Cookie` (default: `[X-API-Key]`) |
 | `cache_control` | `max_body_bytes` | Largest response body to cache (default: 1 MiB) |
 | `headers` | `request`, `response` | Each takes `set` (map), `add` (map), `remove` (list) |
 | `rewrite` | `rules` | List of `match` (regex) and `replace` (may use `$1`); first match wins |
@@ -166,6 +167,17 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 | `waf` | `mode` | `block` to reject with 403, or `log` to warn and pass through |
 | `waf` | `rules` | Rule sets to enable: `sql_injection`, `xss`, `path_traversal`, `command_injection`; omit for all |
 | `waf` | `max_body_bytes` | Max request body bytes to inspect (default: 65536) |
+
+---
+
+### Cache rules
+
+`cache_control` is a shared cache for `GET` and `HEAD`.
+
+- Stored statuses: 200, 203, 204, 301, 308, 404, 410.
+- Not stored: `private`, `no-store`, `no-cache`, `max-age=0`, `s-maxage=0`, `Set-Cookie`, or `Vary` on anything but `Accept-Encoding`.
+- Requests with `Authorization`, `Cookie`, or a `credential_headers` header use the cache only for `public` or `s-maxage` responses.
+- Requests with `Range` or `Upgrade` bypass the cache.
 
 ---
 
