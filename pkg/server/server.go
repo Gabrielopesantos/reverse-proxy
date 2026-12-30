@@ -3,8 +3,12 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -200,6 +204,7 @@ func (s *Server) applyRoutes(ctx context.Context) error {
 
 	var proxies []*proxy.Proxy
 	var allMiddleware []middleware.Middleware
+	handlers := make(map[string]http.Handler, len(routes))
 	for routePathPattern, routeConfig := range routes {
 		p, err := proxy.New(
 			ctx,
@@ -222,7 +227,15 @@ func (s *Server) applyRoutes(ctx context.Context) error {
 			handler = mwList[i].Exec(handler)
 		}
 
-		router.Handle(routePathPattern, handler)
+		handlers[routePathPattern] = handler
+	}
+
+	skipped, err := registerRoutes(router, handlers)
+	if err != nil {
+		return err
+	}
+	for _, pattern := range skipped {
+		s.logger.Warn("route serves its exact path only: the prefix conflicts with another route", "prefix", pattern)
 	}
 
 	s.logger.Debug("routes applied", "count", len(routes))
@@ -247,5 +260,46 @@ func (s *Server) applyRoutes(ctx context.Context) error {
 		}
 	}
 
+	return nil
+}
+
+// registerRoutes adds every route to mux. A route is a path prefix on segment
+// boundaries: "/api" serves "/api" and everything below "/api/", but not
+// "/apix". ServeMux needs a second pattern, "/api/", for that. If the added
+// pattern conflicts with another route, it is left out and returned in skipped:
+// that route then matches its exact path only.
+func registerRoutes(mux *http.ServeMux, handlers map[string]http.Handler) (skipped []string, err error) {
+	// Configured routes first, so that an added pattern never displaces one.
+	// Sorted, so that the result does not depend on map order.
+	routes := slices.Sorted(maps.Keys(handlers))
+	for _, route := range routes {
+		if err := handle(mux, route, handlers[route]); err != nil {
+			return nil, err
+		}
+	}
+	for _, route := range routes {
+		if strings.HasSuffix(route, "/") || strings.HasSuffix(route, "{$}") || strings.HasSuffix(route, "...}") {
+			continue
+		}
+		subtree := route + "/"
+		if _, configured := handlers[subtree]; configured {
+			continue
+		}
+		if err := handle(mux, subtree, handlers[route]); err != nil {
+			skipped = append(skipped, subtree)
+		}
+	}
+	return skipped, nil
+}
+
+// handle registers pattern, and returns an error where ServeMux would panic on
+// an invalid or conflicting pattern.
+func handle(mux *http.ServeMux, pattern string, handler http.Handler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid route %q: %v", pattern, r)
+		}
+	}()
+	mux.Handle(pattern, handler)
 	return nil
 }

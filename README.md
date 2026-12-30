@@ -6,7 +6,8 @@ Simple implementation of a configurable reverse proxy written in Go.
 
 ### Routing
 
-- Path-prefix routing with multiple upstreams per route
+- Path-prefix routing with multiple upstreams per route: `/api` matches `/api` and `/api/...`, not `/apix`; the path is forwarded unchanged
+- If the `/api/` prefix conflicts with another route (for example `GET /api` with `/api/x`), the route matches its exact path only and a warning is logged
 - Hot-reload of runtime config file every 5 seconds (bootstrap-configurable) with atomic swap and zero downtime
 
 ### Load balancing
@@ -185,7 +186,7 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 
 | Listener | Endpoint | Description |
 |----------|----------|-------------|
-| Public (`:8080`) | route paths | Proxied to an upstream; patterns follow Go `http.ServeMux` |
+| Public (`:8080`) | route paths | Proxied to an upstream; longest prefix wins, and Go `http.ServeMux` wildcards work |
 | Admin (`:9090`) | `/healthz` | `200 ok`, or `503` if the last config reload failed |
 | Admin (`:9090`) | `/metrics` | Prometheus metrics |
 
