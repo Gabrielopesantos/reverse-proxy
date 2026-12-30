@@ -14,6 +14,7 @@ Simple implementation of a configurable reverse proxy written in Go.
 
 - `random` (default), `round_robin`, `weighted_round_robin`, `least_connections`, `ip_hash`
 - Unhealthy hosts are automatically skipped
+- `ip_hash` uses the connection address and ignores client headers; behind another proxy, all requests share one upstream
 
 ### Health checking
 
@@ -22,7 +23,8 @@ Simple implementation of a configurable reverse proxy written in Go.
 
 ### Forwarded headers
 
-- `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Proto` injected on every proxied request
+- `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Real-IP` set on every proxied request
+- Inbound values are replaced, unless the connection comes from an address in `RP_TRUSTED_PROXY_CIDRS`. Set it if this proxy runs behind a load balancer; otherwise upstreams see the balancer as the client, and `http` if the balancer ends TLS
 
 ### Observability
 
@@ -73,6 +75,7 @@ These should be provided via CLI flags / env vars and are **not** part of runtim
 - Server read timeout (default: `10s`)
 - Admin listen address (default: `:9090`; empty disables)
 - TLS certificate and key files (set both to enable HTTPS)
+- Trusted proxy IPs or CIDRs, comma-separated (default: none)
 - Global logger level (`debug|info|warn|error`, default: `info`)
 - Global logger format (`text|json`, default: `text`)
 - Global logger output (`stdout|stderr|/path/to/file`, default: `stdout`)
@@ -93,6 +96,7 @@ Env vars (each has a matching CLI flag; flags win):
 - `RP_ACCESS_LOG_FORMAT`
 - `RP_TLS_CERT`
 - `RP_TLS_KEY`
+- `RP_TRUSTED_PROXY_CIDRS`
 
 ### Hot-reloadable (runtime YAML) settings
 
@@ -125,7 +129,7 @@ routes:
           window_size_seconds: 60
           stale_client_ttl_seconds: 300
           trust_proxy_headers: false
-          proxy_header_max_forwards: 5
+          trusted_proxies: 1
       - basic_auth:
           file: ./examples/basic_auth # lines: "user:bcrypt_hash"
       - cache_control:
@@ -155,7 +159,7 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 | `rate_limiter` | `window_size_seconds` | Sliding window size in seconds |
 | `rate_limiter` | `stale_client_ttl_seconds` | Eviction TTL for inactive client buckets |
 | `rate_limiter` | `trust_proxy_headers` | If `true`, derive client IP from `X-Forwarded-For`/`X-Real-IP` |
-| `rate_limiter` | `proxy_header_max_forwards` | Max XFF entries to inspect |
+| `rate_limiter` | `trusted_proxies` | Number of trusted proxies in front; the client IP is that many entries from the right of `X-Forwarded-For` (default: 1) |
 | `rate_limiter` | `max_clients` | Maximum tracked clients; new clients get 429 at the cap (default: 100000) |
 | `basic_auth` | `file` | Path to credentials file (`user:bcrypt_hash` per line) |
 | `cache_control` | `duration` | Response TTL as a Go duration string (e.g. `30s`, `5m`) |

@@ -45,8 +45,8 @@ func TestRateLimiter_DefaultsAppliedInInit(t *testing.T) {
 	if rl.StaleClientTTLSecs != defaultStaleClientTTLSeconds {
 		t.Fatalf("expected default stale ttl %d, got %d", defaultStaleClientTTLSeconds, rl.StaleClientTTLSecs)
 	}
-	if rl.ProxyHeaderMaxForwards != 5 {
-		t.Fatalf("expected default proxy max forwards 5, got %d", rl.ProxyHeaderMaxForwards)
+	if rl.TrustedProxies != 1 {
+		t.Fatalf("expected default trusted proxies 1, got %d", rl.TrustedProxies)
 	}
 }
 
@@ -229,6 +229,8 @@ func TestRateLimiter_TrustProxyHeadersUsesXForwardedFor(t *testing.T) {
 		MaxRequests:       1,
 		WindowSizeSecs:    2,
 		TrustProxyHeaders: true,
+		// The requests below passed through two proxies.
+		TrustedProxies: 2,
 	}
 	initRateLimiterForTest(t, &rl)
 	h := rl.Exec(okHandler())
@@ -346,5 +348,16 @@ func TestRateLimiter_PrevWindowWeighting(t *testing.T) {
 	// neither full (max) nor zero, but proportional to remaining capacity.
 	if allowedW2 < 3 || allowedW2 > 7 {
 		t.Fatalf("expected ~5 admissions into W2, got %d", allowedW2)
+	}
+}
+
+func TestParseClientIPIgnoresClientSuppliedEntries(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Add("X-Forwarded-For", "6.6.6.6")
+	r.Header.Add("X-Forwarded-For", "203.0.113.5")
+	for hops, want := range map[int]string{1: "203.0.113.5", 2: "6.6.6.6", 3: ""} {
+		if got := parseClientIPFromHeaders(r, hops); got != want {
+			t.Errorf("hops %d: got %q, want %q", hops, got, want)
+		}
 	}
 }

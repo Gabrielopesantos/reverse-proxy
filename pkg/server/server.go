@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ type Server struct {
 	proxiesMu        sync.Mutex
 	tlsCert          string
 	tlsKey           string
+	trustedProxies   []netip.Prefix
 
 	// lastReloadErr stores the most recent reload failure (or nil) so the
 	// admin /healthz endpoint can report a stale-config condition.
@@ -80,6 +82,11 @@ func WithTLSFiles(cert, key string) Option {
 // not registered on the public mux).
 func WithAdminAddress(addr string) Option {
 	return func(s *Server) { s.adminAddr = addr }
+}
+
+// WithTrustedProxies sets the peers whose forwarded headers are kept.
+func WithTrustedProxies(prefixes []netip.Prefix) Option {
+	return func(s *Server) { s.trustedProxies = prefixes }
 }
 
 // WithAccessLog wraps every proxied request with access logging.
@@ -233,6 +240,7 @@ func (s *Server) applyRoutes(ctx context.Context) error {
 			proxy.WithHealthCheckInterval(time.Duration(routeConfig.HealthCheckIntervalSeconds)*time.Second),
 			proxy.WithHealthCheckPath(routeConfig.HealthCheckPath),
 			proxy.WithLogger(s.logger),
+			proxy.WithTrustedProxies(s.trustedProxies),
 		)
 		if err != nil {
 			return err
