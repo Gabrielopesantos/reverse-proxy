@@ -29,18 +29,21 @@ func (w *loggingResponseWriter) WriteHeader(statusCode int) {
 // Unwrap lets http.ResponseController fall through to the underlying writer.
 func (w *loggingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// Hijack and Flush go through http.ResponseController, because the wrapped
+// writer may support them only through its own Unwrap.
 func (w *loggingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.statusCode = http.StatusSwitchingProtocols
 	}
-	return nil, nil, http.ErrNotSupported
+	return conn, rw, err
 }
 
-func (w *loggingResponseWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+func (w *loggingResponseWriter) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
+
+func (w *loggingResponseWriter) Flush() { _ = w.FlushError() }
 
 func (w *loggingResponseWriter) Push(target string, opts *http.PushOptions) error {
 	if p, ok := w.ResponseWriter.(http.Pusher); ok {

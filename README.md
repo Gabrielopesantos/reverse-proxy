@@ -200,6 +200,8 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 | `proxy_request_duration_seconds` | Histogram | `route`, `method` |
 | `proxy_upstream_healthy` | Gauge | `host` |
 
+Non-standard request methods are recorded with `method="other"`.
+
 ---
 
 ### Running

@@ -133,6 +133,18 @@ func (w *accessTrackingWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// Unwrap lets http.ResponseController reach Flush on the underlying writer.
+func (w *accessTrackingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Hijack hands over the connection for protocol upgrades such as WebSocket.
+func (w *accessTrackingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.status = http.StatusSwitchingProtocols
+	}
+	return conn, rw, err
+}
+
 // accessLockedWriter serialises slog handler writes with the background flusher.
 type accessLockedWriter struct {
 	w  *bufio.Writer

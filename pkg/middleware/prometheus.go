@@ -40,15 +40,27 @@ func (p *Prometheus) Exec(next http.Handler) http.Handler {
 		}
 
 		metrics.RequestsTotal.
-			WithLabelValues(p.Route, r.Method, statusBucket(status)).
+			WithLabelValues(p.Route, methodLabel(r.Method), statusBucket(status)).
 			Inc()
 		metrics.RequestDuration.
-			WithLabelValues(p.Route, r.Method).
+			WithLabelValues(p.Route, methodLabel(r.Method)).
 			Observe(time.Since(start).Seconds())
 	})
 }
 
 func (p *Prometheus) Close() error { return nil }
+
+// methodLabel maps non-standard methods to "other": clients choose the method,
+// and every new label value costs memory.
+func methodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return "other"
+	}
+}
 
 // statusBucket collapses HTTP status codes into "1xx".."5xx" so that the
 // Prometheus label cardinality stays bounded regardless of upstream behaviour.
