@@ -12,6 +12,9 @@ type CachedResponse struct {
 	Headers    map[string][]string
 	Body       []byte
 	ExpiresAt  time.Time
+	// Shared reports that the upstream allowed reuse for requests that carry
+	// credentials (public or s-maxage).
+	Shared bool
 }
 
 // IsExpired reports whether the cached entry is past its expiry time.

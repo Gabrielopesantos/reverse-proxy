@@ -34,6 +34,9 @@ type CacheControl struct {
 
 	MaxItems     uint `yaml:"max_items"`
 	MaxBodyBytes int  `yaml:"max_body_bytes,omitempty"`
+	// CredentialHeaders names request headers that identify a user, in addition
+	// to Authorization and Cookie. Defaults to X-API-Key when omitted.
+	CredentialHeaders []string `yaml:"credential_headers"`
 
 	cache  *utils.SizeLimitedCache
 	logger *slog.Logger
@@ -67,6 +70,10 @@ func (cc *CacheControl) Init(ctx context.Context) error {
 	}
 	cc.cache = utils.NewSizeLimitedCache(maxItems)
 
+	if cc.CredentialHeaders == nil {
+		cc.CredentialHeaders = []string{"X-API-Key"}
+	}
+
 	if cc.MaxBodyBytes <= 0 {
 		cc.MaxBodyBytes = defaultMaxCacheBodyBytes
 	}
@@ -76,22 +83,24 @@ func (cc *CacheControl) Init(ctx context.Context) error {
 
 func (cc *CacheControl) Exec(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
+			r.Header.Get("Upgrade") != "" || r.Header.Get("Range") != "" {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		reqCC := parseRequestCacheControl(r.Header.Get("Cache-Control"))
+		reqCC := parseCacheControl(r.Header)
 
 		if reqCC.noStore {
 			next.ServeHTTP(w, r)
 			return
 		}
 
+		hasCredentials := cc.hasCredentials(r.Header)
 		cacheKey := buildCacheKey(r)
 
 		if !reqCC.noCache {
-			if cached := cc.cache.GetResponse(cacheKey); cached != nil {
+			if cached := cc.cache.GetResponse(cacheKey); cached != nil && (cached.Shared || !hasCredentials) {
 				writeCachedResponse(w, cached)
 				return
 			}
@@ -99,6 +108,10 @@ func (cc *CacheControl) Exec(next http.Handler) http.Handler {
 
 		buf := bufferPool.Get().(*bytes.Buffer)
 		buf.Reset()
+		// The buffer goes back to the pool on every path; cached entries hold
+		// their own copy of the body.
+		defer bufferPool.Put(buf)
+
 		crw := &captureResponseWriter{
 			ResponseWriter: w,
 			statusCode:     http.StatusOK,
@@ -107,30 +120,67 @@ func (cc *CacheControl) Exec(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(crw, r)
 
-		respCC := parseResponseCacheControl(crw.Header().Get("Cache-Control"))
-		if respCC.noStore || crw.overflow {
-			// Buffer is unusable for caching; recycle and skip.
-			bufferPool.Put(buf)
+		respCC := parseCacheControl(crw.Header())
+		shared := respCC.public || respCC.sMaxAge > 0
+		if crw.overflow || (hasCredentials && !shared) || !isStorable(crw.statusCode, crw.Header(), respCC) {
 			return
 		}
 
+		// s-maxage takes precedence over max-age in a shared cache.
 		ttl := cc.durationTime
-		if respCC.maxAge > 0 {
+		switch {
+		case respCC.sMaxAge > 0:
+			ttl = time.Duration(respCC.sMaxAge) * time.Second
+		case respCC.maxAge > 0:
 			ttl = time.Duration(respCC.maxAge) * time.Second
 		}
-
-		// Snapshot the body into a right-sized slice so we can return the
-		// pooled buffer immediately. Cached entries outlive this call.
-		body := append([]byte(nil), crw.body.Bytes()...)
-		bufferPool.Put(buf)
 
 		cc.cache.CacheResponse(cacheKey, &utils.CachedResponse{
 			StatusCode: crw.statusCode,
 			Headers:    map[string][]string(crw.Header().Clone()),
-			Body:       body,
+			Body:       append([]byte(nil), crw.body.Bytes()...),
 			ExpiresAt:  time.Now().Add(ttl),
+			Shared:     shared,
 		})
 	})
+}
+
+func (cc *CacheControl) hasCredentials(h http.Header) bool {
+	if h.Get("Authorization") != "" || h.Get("Cookie") != "" {
+		return true
+	}
+	for _, name := range cc.CredentialHeaders {
+		if h.Get(name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// isStorable reports whether a response may be kept in a shared cache.
+func isStorable(status int, header http.Header, cc cacheControlDirectives) bool {
+	switch status {
+	case http.StatusOK, http.StatusNonAuthoritativeInfo, http.StatusNoContent,
+		http.StatusMovedPermanently, http.StatusPermanentRedirect,
+		http.StatusNotFound, http.StatusGone:
+	default:
+		return false
+	}
+	if cc.noStore || cc.noCache || cc.private || cc.sMaxAge == 0 || (cc.sMaxAge < 0 && cc.maxAge == 0) {
+		return false
+	}
+	if len(header.Values("Set-Cookie")) > 0 {
+		return false
+	}
+	// Accept-Encoding is part of the cache key; any other Vary is not.
+	for _, line := range header.Values("Vary") {
+		for _, name := range strings.Split(line, ",") {
+			if name = strings.TrimSpace(name); name != "" && !strings.EqualFold(name, "Accept-Encoding") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (cc *CacheControl) Close() error { return nil }
@@ -182,29 +232,33 @@ func (c *captureResponseWriter) Unwrap() http.ResponseWriter { return c.Response
 type cacheControlDirectives struct {
 	noCache bool
 	noStore bool
+	private bool
+	public  bool
 	maxAge  int // seconds; -1 means not set
+	sMaxAge int // seconds; -1 means not set
 }
 
-func parseRequestCacheControl(header string) cacheControlDirectives {
-	return parseCacheControlHeader(header)
-}
-
-func parseResponseCacheControl(header string) cacheControlDirectives {
-	return parseCacheControlHeader(header)
-}
-
-func parseCacheControlHeader(header string) cacheControlDirectives {
-	d := cacheControlDirectives{maxAge: -1}
-	for _, directive := range strings.Split(header, ",") {
-		directive = strings.TrimSpace(strings.ToLower(directive))
-		switch {
-		case directive == "no-cache":
+// parseCacheControl reads every Cache-Control line of h.
+func parseCacheControl(h http.Header) cacheControlDirectives {
+	d := cacheControlDirectives{maxAge: -1, sMaxAge: -1}
+	for _, directive := range strings.Split(strings.Join(h.Values("Cache-Control"), ","), ",") {
+		name, value, _ := strings.Cut(strings.TrimSpace(strings.ToLower(directive)), "=")
+		switch name {
+		case "no-cache":
 			d.noCache = true
-		case directive == "no-store":
+		case "no-store":
 			d.noStore = true
-		case strings.HasPrefix(directive, "max-age="):
-			if v, err := strconv.Atoi(strings.TrimPrefix(directive, "max-age=")); err == nil {
+		case "private":
+			d.private = true
+		case "public":
+			d.public = true
+		case "max-age":
+			if v, err := strconv.Atoi(value); err == nil {
 				d.maxAge = v
+			}
+		case "s-maxage":
+			if v, err := strconv.Atoi(value); err == nil {
+				d.sMaxAge = v
 			}
 		}
 	}
@@ -221,6 +275,10 @@ func buildCacheKey(r *http.Request) [16]byte {
 	buf = append(buf, r.URL.Path...)
 	buf = append(buf, '?')
 	buf = append(buf, r.URL.RawQuery...)
+	for _, v := range r.Header.Values("Accept-Encoding") {
+		buf = append(buf, '\n')
+		buf = append(buf, v...)
+	}
 	sum := md5.Sum(buf)
 	*bp = buf[:0]
 	keyBufPool.Put(bp)
