@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -75,6 +76,7 @@ const (
 	envAccessLogFormat = "RP_ACCESS_LOG_FORMAT"
 	envTLSCert         = "RP_TLS_CERT"
 	envTLSKey          = "RP_TLS_KEY"
+	envTrustedProxies  = "RP_TRUSTED_PROXY_CIDRS"
 )
 
 type BootstrapConfig struct {
@@ -95,6 +97,10 @@ type BootstrapConfig struct {
 
 	TLSCertFile string // path to TLS certificate; enables HTTPS when non-empty
 	TLSKeyFile  string // path to TLS private key; must be set together with TLSCertFile
+
+	// TrustedProxyCIDRs lists the proxies in front of this one. Forwarded headers
+	// from any other address are replaced.
+	TrustedProxyCIDRs []netip.Prefix
 }
 
 func DefaultBootstrapConfig() BootstrapConfig {
@@ -188,6 +194,7 @@ func LoadBootstrap(args []string, environ []string) (*BootstrapConfig, error) {
 	accessLogOutput := fs.String("access-log-output", string(cfg.AccessLogOutput), "Access log output: stdout|stderr|/path/to/file")
 	accessLogFormat := fs.String("access-log-format", string(cfg.AccessLogFormat), "Access log format: json|combined")
 	tlsCert := fs.String("tls-cert", cfg.TLSCertFile, "Path to TLS certificate file (enables HTTPS + HTTP/2)")
+	trustedProxies := fs.String("trusted-proxy-cidrs", envGet(env, envTrustedProxies), "Comma-separated IPs or CIDRs whose forwarded headers are kept")
 	tlsKey := fs.String("tls-key", cfg.TLSKeyFile, "Path to TLS private key file")
 
 	if err := fs.Parse(args); err != nil {
@@ -205,6 +212,12 @@ func LoadBootstrap(args []string, environ []string) (*BootstrapConfig, error) {
 	cfg.AccessLogFormat = AccessLogFormat(strings.ToLower(strings.TrimSpace(*accessLogFormat)))
 	cfg.TLSCertFile = strings.TrimSpace(*tlsCert)
 	cfg.TLSKeyFile = strings.TrimSpace(*tlsKey)
+
+	prefixes, err := parsePrefixes(*trustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("trusted-proxy-cidrs: %w", err)
+	}
+	cfg.TrustedProxyCIDRs = prefixes
 
 	if err := validateLogFormat(cfg.LogFormat); err != nil {
 		return nil, fmt.Errorf("log-format: %w", err)
@@ -230,6 +243,28 @@ func LoadBootstrap(args []string, environ []string) (*BootstrapConfig, error) {
 	}
 
 	return &cfg, nil
+}
+
+// parsePrefixes parses a comma-separated list of IP addresses and CIDRs.
+func parsePrefixes(list string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, item := range strings.Split(list, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(item); err == nil {
+			addr = addr.Unmap().WithZone("")
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(item)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IP or CIDR %q", item)
+		}
+		out = append(out, prefix)
+	}
+	return out, nil
 }
 
 func parseEnv(environ []string) map[string]string {

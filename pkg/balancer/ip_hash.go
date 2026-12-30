@@ -4,7 +4,6 @@ import (
 	"hash/fnv"
 	"net"
 	"net/http"
-	"strings"
 )
 
 func init() {
@@ -49,18 +48,9 @@ func (ih *IPHashBalancer) BalanceFor(r *http.Request) (string, error) {
 	return "", ErrNoHost
 }
 
-// extractClientIP returns the original client IP from the request, preferring
-// X-Real-IP, then the first value of X-Forwarded-For, then RemoteAddr.
+// extractClientIP returns the connection address. Client-supplied headers are
+// ignored, so that a client cannot choose its upstream.
 func extractClientIP(r *http.Request) string {
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		return strings.TrimSpace(ip)
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if idx := strings.Index(xff, ","); idx != -1 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return strings.TrimSpace(xff)
-	}
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

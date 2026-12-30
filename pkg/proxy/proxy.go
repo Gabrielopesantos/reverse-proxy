@@ -88,7 +88,7 @@ type Proxy struct {
 // buildUpstreams parses each upstream URL, creates an httputil.ReverseProxy
 // with forwarded-header injection, and returns both the proxy map and an
 // initial health map (all false until probed).
-func buildUpstreams(upstreams []string) (map[string]*httputil.ReverseProxy, map[string]bool, error) {
+func buildUpstreams(upstreams []string, trusted trustedProxies) (map[string]*httputil.ReverseProxy, map[string]bool, error) {
 	hostRevProxyMap := make(map[string]*httputil.ReverseProxy, len(upstreams))
 	hostHealthMap := make(map[string]bool, len(upstreams))
 	for _, host := range upstreams {
@@ -100,13 +100,12 @@ func buildUpstreams(upstreams []string) (map[string]*httputil.ReverseProxy, map[
 			return nil, nil, fmt.Errorf("failed to parse upstream url '%s': %w", host, err)
 		}
 		target := upstreamURL // capture for closure
-		reverseProxy := httputil.NewSingleHostReverseProxy(target)
-		reverseProxy.Transport = proxyTransport
-		// NOTE: Director needs to be explicity set as nil otherwise proxy complains
-		reverseProxy.Director = nil
-		reverseProxy.Rewrite = func(req *httputil.ProxyRequest) {
-			req.SetURL(target)
-			injectForwardedHeaders(req)
+		reverseProxy := &httputil.ReverseProxy{
+			Transport: proxyTransport,
+			Rewrite: func(req *httputil.ProxyRequest) {
+				req.SetURL(target)
+				trusted.setForwardedHeaders(req)
+			},
 		}
 		hostHealthMap[host] = false
 		hostRevProxyMap[host] = reverseProxy
@@ -132,7 +131,7 @@ func New(ctx context.Context, upstreams []string, opts ...Option) (*Proxy, error
 		o.hcPath = "/"
 	}
 
-	hosts, hostsHealth, err := buildUpstreams(upstreams)
+	hosts, hostsHealth, err := buildUpstreams(upstreams, o.trusted)
 	if err != nil {
 		return nil, err
 	}
@@ -253,29 +252,6 @@ func (p *Proxy) logHealth(host string, err error) {
 		return
 	}
 	p.logger.Debug("upstream healthy", "host", host)
-}
-
-// injectForwardedHeaders sets X-Forwarded-For, X-Real-IP, and X-Forwarded-Proto
-// on the outbound request so upstreams can identify the original client.
-func injectForwardedHeaders(proxyReq *httputil.ProxyRequest) {
-	clientIP, _, err := net.SplitHostPort(proxyReq.In.RemoteAddr)
-	if err != nil {
-		clientIP = proxyReq.In.RemoteAddr
-	}
-
-	// Append rather than concat: net/http joins multi-value headers with ", "
-	// on the wire, saving a per-request string allocation.
-	proxyReq.In.Header["X-Forwarded-For"] = append(proxyReq.In.Header["X-Forwarded-For"], clientIP)
-
-	if proxyReq.In.Header.Get("X-Real-IP") == "" {
-		proxyReq.In.Header.Set("X-Real-IP", clientIP)
-	}
-
-	scheme := "http"
-	if proxyReq.In.TLS != nil {
-		scheme = "https"
-	}
-	proxyReq.In.Header.Set("X-Forwarded-Proto", scheme)
 }
 
 // probeUpstream performs an HTTP GET to path on hostAddr and returns nil when

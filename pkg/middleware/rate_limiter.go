@@ -16,11 +16,11 @@ func init() {
 }
 
 const (
-	defaultMaxRequests            = 100
-	defaultWindowSizeSeconds      = 20
-	defaultStaleClientTTLSeconds  = 300
-	defaultMaxClients             = 100_000
-	defaultProxyHeaderMaxForwards = 5
+	defaultMaxRequests           = 100
+	defaultWindowSizeSeconds     = 20
+	defaultStaleClientTTLSeconds = 300
+	defaultMaxClients            = 100_000
+	defaultTrustedProxies        = 1
 )
 
 type RateLimiter struct {
@@ -34,8 +34,10 @@ type RateLimiter struct {
 	MaxClients uint `yaml:"max_clients,omitempty"`
 
 	// TrustProxyHeaders enables trusting the X-Forwarded-For header from the proxy.
-	TrustProxyHeaders      bool `yaml:"trust_proxy_headers,omitempty"`
-	ProxyHeaderMaxForwards int  `yaml:"proxy_header_max_forwards,omitempty"`
+	// TrustedProxies is the number of trusted proxies in front of this
+	// one; the client IP is that many entries from the right of X-Forwarded-For.
+	TrustProxyHeaders bool `yaml:"trust_proxy_headers,omitempty"`
+	TrustedProxies    int  `yaml:"trusted_proxies,omitempty"`
 
 	counters    sync.Map     // map[string]*clientCounter
 	clientCount atomic.Int64 // approximates len(counters); avoids ranging the sync.Map on the hot path
@@ -119,8 +121,8 @@ func (rl *RateLimiter) Init(ctx context.Context) error {
 	if rl.StaleClientTTLSecs == 0 {
 		rl.StaleClientTTLSecs = defaultStaleClientTTLSeconds
 	}
-	if rl.ProxyHeaderMaxForwards <= 0 {
-		rl.ProxyHeaderMaxForwards = defaultProxyHeaderMaxForwards
+	if rl.TrustedProxies <= 0 {
+		rl.TrustedProxies = defaultTrustedProxies
 	}
 	if rl.MaxClients == 0 {
 		rl.MaxClients = defaultMaxClients
@@ -213,46 +215,37 @@ func (rl *RateLimiter) getOrCreateClientCounter(clientAddr string, now time.Time
 
 func (rl *RateLimiter) clientIP(r *http.Request) string {
 	if rl.TrustProxyHeaders {
-		if ip := parseClientIPFromHeaders(r, rl.ProxyHeaderMaxForwards); ip != "" {
+		if ip := parseClientIPFromHeaders(r, rl.TrustedProxies); ip != "" {
 			return ip
 		}
 	}
 	return remoteAddrIP(r.RemoteAddr)
 }
 
-func parseClientIPFromHeaders(r *http.Request, maxForwards int) string {
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff != "" {
+// parseClientIPFromHeaders returns the client IP that the outermost trusted
+// proxy recorded, or "" if the headers do not hold one. Entries further left
+// are supplied by the client and are never used.
+func parseClientIPFromHeaders(r *http.Request, trustedProxies int) string {
+	if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 		parts := strings.Split(xff, ",")
-		limit := len(parts)
-		if maxForwards > 0 && limit > maxForwards {
-			limit = maxForwards
+		if trustedProxies > len(parts) {
+			return ""
 		}
-		for i := 0; i < limit; i++ {
-			candidate := strings.TrimSpace(parts[i])
-			if candidate == "" {
-				continue
-			}
-			if host, _, err := net.SplitHostPort(candidate); err == nil {
-				candidate = host
-			}
-			if net.ParseIP(candidate) != nil {
-				return candidate
-			}
-		}
+		return parseIP(parts[len(parts)-trustedProxies])
 	}
+	return parseIP(r.Header.Get("X-Real-IP"))
+}
 
-	xri := strings.TrimSpace(r.Header.Get("X-Real-IP"))
-	if xri != "" {
-		if host, _, err := net.SplitHostPort(xri); err == nil {
-			xri = host
-		}
-		if net.ParseIP(xri) != nil {
-			return xri
-		}
+// parseIP returns the IP in s, which may carry a port, or "".
+func parseIP(s string) string {
+	s = strings.TrimSpace(s)
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
 	}
-
-	return ""
+	if net.ParseIP(s) == nil {
+		return ""
+	}
+	return s
 }
 
 func remoteAddrIP(remoteAddr string) string {

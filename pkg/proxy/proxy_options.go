@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"log/slog"
+	"net/netip"
 	"time"
 
 	"github.com/gabrielopesantos/reverse-proxy/pkg/balancer"
@@ -16,6 +17,7 @@ type options struct {
 	hcInterval time.Duration
 	hcPath     string
 	logger     *slog.Logger
+	trusted    trustedProxies
 }
 
 func WithLoadBalancerStrategy(s balancer.LoadBalancerStrategy) Option {
@@ -36,4 +38,9 @@ func WithHealthCheckPath(path string) Option {
 
 func WithLogger(l *slog.Logger) Option {
 	return func(o *options) { o.logger = l }
+}
+
+// WithTrustedProxies sets the peers whose forwarded headers are kept.
+func WithTrustedProxies(prefixes []netip.Prefix) Option {
+	return func(o *options) { o.trusted = prefixes }
 }

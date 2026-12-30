@@ -54,6 +54,7 @@ func main() {
 		server.WithAdminAddress(bootstrapCfg.AdminAddr),
 		server.WithReadTimeout(bootstrapCfg.ReadTimeout),
 		server.WithAccessLog(accessLogWrap),
+		server.WithTrustedProxies(bootstrapCfg.TrustedProxyCIDRs),
 	}
 	if bootstrapCfg.TLSCertFile != "" {
 		srvOpts = append(srvOpts, server.WithTLSFiles(bootstrapCfg.TLSCertFile, bootstrapCfg.TLSKeyFile))
@@ -67,6 +68,7 @@ func main() {
 		"listen_addr", bootstrapCfg.ListenAddr,
 		"admin_addr", bootstrapCfg.AdminAddr,
 		"tls", bootstrapCfg.TLSCertFile != "",
+		"trusted_proxy_cidrs", bootstrapCfg.TrustedProxyCIDRs,
 		"log_level", bootstrapCfg.LogLevel,
 		"log_format", bootstrapCfg.LogFormat,
 		"log_output", bootstrapCfg.LogOutput,
