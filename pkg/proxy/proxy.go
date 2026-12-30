@@ -68,6 +68,24 @@ var proxyTransport http.RoundTripper = func() http.RoundTripper {
 	return t
 }()
 
+// copyBufferSize matches the buffer that ReverseProxy allocates without a pool.
+const copyBufferSize = 32 * 1024
+
+// bufferPool recycles response copy buffers across all upstreams. It stores
+// array pointers, so that Put does not allocate.
+type bufferPool struct{ pool sync.Pool }
+
+func (b *bufferPool) Get() []byte {
+	if buf, ok := b.pool.Get().(*[copyBufferSize]byte); ok {
+		return buf[:]
+	}
+	return make([]byte, copyBufferSize)
+}
+
+func (b *bufferPool) Put(buf []byte) { b.pool.Put((*[copyBufferSize]byte)(buf)) }
+
+var copyBuffers = &bufferPool{}
+
 type Proxy struct {
 	// Hosts maps upstream URLs to httputil.ReverseProxy instances.
 	hosts map[string]*httputil.ReverseProxy
@@ -101,7 +119,8 @@ func buildUpstreams(upstreams []string, trusted trustedProxies) (map[string]*htt
 		}
 		target := upstreamURL // capture for closure
 		reverseProxy := &httputil.ReverseProxy{
-			Transport: proxyTransport,
+			Transport:  proxyTransport,
+			BufferPool: copyBuffers,
 			Rewrite: func(req *httputil.ProxyRequest) {
 				req.SetURL(target)
 				trusted.setForwardedHeaders(req)

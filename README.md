@@ -161,7 +161,7 @@ For a working example see [`examples/config.yaml`](./examples/config.yaml).
 | `rate_limiter` | `trust_proxy_headers` | If `true`, derive client IP from `X-Forwarded-For`/`X-Real-IP` |
 | `rate_limiter` | `trusted_proxies` | Number of trusted proxies in front; the client IP is that many entries from the right of `X-Forwarded-For` (default: 1) |
 | `rate_limiter` | `max_clients` | Maximum tracked clients; new clients get 429 at the cap (default: 100000) |
-| `basic_auth` | `file` | Path to credentials file (`user:bcrypt_hash` per line) |
+| `basic_auth` | `file` | Path to credentials file (`user:bcrypt_hash` per line); successful checks are cached in memory until the config reloads |
 | `cache_control` | `duration` | Response TTL as a Go duration string (e.g. `30s`, `5m`) |
 | `cache_control` | `max_items` | Maximum number of cached responses (LRU eviction) |
 | `cache_control` | `credential_headers` | Request headers that identify a user, besides `Authorization` and `Cookie` (default: `[X-API-Key]`) |
