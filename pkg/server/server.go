@@ -184,11 +184,16 @@ func (s *Server) buildAdminMux() *http.ServeMux {
 }
 
 func (s *Server) healthzHandler(w http.ResponseWriter, _ *http.Request) {
-	if msg := s.lastReloadErr.Load(); msg != nil {
+	// A file that does not load is reported before a failure to apply routes.
+	msg := s.config.ReloadError()
+	if applyErr := s.lastReloadErr.Load(); msg == "" && applyErr != nil {
+		msg = *applyErr
+	}
+	if msg != "" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte("stale config: "))
-		_, _ = w.Write([]byte(*msg))
+		_, _ = w.Write([]byte(msg))
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -205,6 +210,20 @@ func (s *Server) applyRoutes(ctx context.Context) error {
 	var proxies []*proxy.Proxy
 	var allMiddleware []middleware.Middleware
 	handlers := make(map[string]http.Handler, len(routes))
+
+	// If the new routes are rejected, release what was built for them.
+	applied := false
+	defer func() {
+		if applied {
+			return
+		}
+		for _, p := range proxies {
+			p.Stop()
+		}
+		for _, routeConfig := range routes {
+			s.closeMiddleware(routeConfig.Middleware())
+		}
+	}()
 	for routePathPattern, routeConfig := range routes {
 		p, err := proxy.New(
 			ctx,
@@ -240,6 +259,7 @@ func (s *Server) applyRoutes(ctx context.Context) error {
 
 	s.logger.Debug("routes applied", "count", len(routes))
 	s.handler.mux.Store(router)
+	applied = true
 
 	s.proxiesMu.Lock()
 	oldProxies := s.activeProxies
@@ -254,13 +274,17 @@ func (s *Server) applyRoutes(ctx context.Context) error {
 		p.Stop()
 		p.Drain(drainCtx)
 	}
-	for _, mw := range oldMiddleware {
+	s.closeMiddleware(oldMiddleware)
+
+	return nil
+}
+
+func (s *Server) closeMiddleware(list []middleware.Middleware) {
+	for _, mw := range list {
 		if err := mw.Close(); err != nil {
 			s.logger.Warn("middleware close error", "err", err)
 		}
 	}
-
-	return nil
 }
 
 // registerRoutes adds every route to mux. A route is a path prefix on segment

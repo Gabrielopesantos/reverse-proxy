@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -31,6 +34,24 @@ type Config struct {
 	configPath      string
 	watchInterval   time.Duration
 	reloadCallbacks []func()
+	// loadedHash identifies the file content that Routes was built from.
+	loadedHash [32]byte
+	// reloadErr holds the failure of the latest reload attempt, or nil.
+	reloadErr atomic.Pointer[string]
+}
+
+// ReloadError returns why the config file could not be loaded on the latest
+// attempt, or "" if Routes matches the file.
+func (c *Config) ReloadError() string {
+	if msg := c.reloadErr.Load(); msg != nil {
+		return *msg
+	}
+	return ""
+}
+
+func (c *Config) setReloadError(err error) {
+	msg := err.Error()
+	c.reloadErr.Store(&msg)
 }
 
 type Route struct {
@@ -76,7 +97,11 @@ func LoadConfig(ctx context.Context, bootstrapCfg *BootstrapConfig, logger *slog
 		configPath:    bootstrapCfg.ConfigPath,
 		watchInterval: bootstrapCfg.ReloadInterval,
 	}
-	if err := readConfigFile(ctx, logger, cfg); err != nil {
+	data, err := os.ReadFile(cfg.configPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := applyConfigData(ctx, logger, cfg, data); err != nil {
 		return nil, err
 	}
 
@@ -107,7 +132,6 @@ func (c *Config) Watch(ctx context.Context, logger *slog.Logger) error {
 	defer ticker.Stop()
 
 	target := filepath.Clean(c.configPath)
-	var lastHash [32]byte
 	debounce := time.NewTimer(time.Hour)
 	debounce.Stop()
 	pending := false
@@ -116,18 +140,30 @@ func (c *Config) Watch(ctx context.Context, logger *slog.Logger) error {
 		data, err := os.ReadFile(c.configPath)
 		if err != nil {
 			logger.Warn("could not read config file", "err", err)
+			c.setReloadError(err)
 			return
 		}
-		hash := sha256.Sum256(data)
-		if hash == lastHash {
+		c.mu.RLock()
+		unchanged := sha256.Sum256(data) == c.loadedHash
+		c.mu.RUnlock()
+		if unchanged {
+			// The file may be back to the loaded content after a bad edit.
+			c.reloadErr.Store(nil)
 			return
 		}
-		if err := readConfigFile(ctx, logger, c); err != nil {
+		// An editor that saves in place truncates the file first. Empty YAML is
+		// valid and has no routes, so loading it would drop all traffic.
+		if len(bytes.TrimSpace(data)) == 0 {
+			logger.Warn("config file is empty, keeping the current routes")
+			c.setReloadError(errors.New("config file is empty"))
+			return
+		}
+		if err := applyConfigData(ctx, logger, c, data); err != nil {
 			logger.Warn("could not parse updated config file", "err", err)
+			c.setReloadError(err)
 			return
 		}
-		lastHash = hash
-
+		c.reloadErr.Store(nil)
 		c.mu.RLock()
 		callbacks := make([]func(), len(c.reloadCallbacks))
 		copy(callbacks, c.reloadCallbacks)
@@ -178,17 +214,12 @@ func (c *Config) Watch(ctx context.Context, logger *slog.Logger) error {
 	}
 }
 
-// readConfigFile reads and parses the config file, builds middleware (which
+// applyConfigData parses the config file content, builds middleware (which
 // may spawn long-lived goroutines), and only then takes the write lock to
 // swap the routes map. Holding the lock across YAML parsing or middleware
 // initialisation would block all in-flight Snapshot() calls for the full
 // duration of the parse.
-func readConfigFile(ctx context.Context, logger *slog.Logger, config *Config) error {
-	data, err := os.ReadFile(config.configPath)
-	if err != nil {
-		return err
-	}
-
+func applyConfigData(ctx context.Context, logger *slog.Logger, config *Config, data []byte) error {
 	parsed := &Config{}
 	if err := yaml.Unmarshal(data, parsed); err != nil {
 		return err
@@ -196,17 +227,36 @@ func readConfigFile(ctx context.Context, logger *slog.Logger, config *Config) er
 
 	ctx = middleware.ContextWithLogger(ctx, logger)
 	if err := parseRoutesMiddleware(ctx, parsed); err != nil {
+		// Stop what was already built: a bad file is retried on every tick.
+		closeMiddleware(logger, parsed)
 		return err
 	}
 
 	config.mu.Lock()
 	config.Routes = parsed.Routes
+	config.loadedHash = sha256.Sum256(data)
 	config.mu.Unlock()
 	return nil
 }
 
+func closeMiddleware(logger *slog.Logger, config *Config) {
+	for _, route := range config.Routes {
+		if route == nil {
+			continue
+		}
+		for _, mw := range route.middlewareList {
+			if err := mw.Close(); err != nil {
+				logger.Warn("middleware close error", "err", err)
+			}
+		}
+	}
+}
+
 func parseRoutesMiddleware(ctx context.Context, config *Config) error {
-	for _, routeConfig := range config.Routes {
+	for path, routeConfig := range config.Routes {
+		if routeConfig == nil {
+			return fmt.Errorf("route %q has no configuration", path)
+		}
 		// Stable-sort by phase: phase boundaries are fixed, but order within a
 		// phase (and repeated entries of the same type) follows the config list.
 		slices.SortStableFunc(routeConfig.MiddlewareConfig, func(a, b map[middleware.MiddlewareType]interface{}) int {
