@@ -124,6 +124,10 @@ func New(ctx context.Context, upstreams []string, opts ...Option) (*Proxy, error
 	for _, opt := range opts {
 		opt(o)
 	}
+	// Routes without healthcheck_interval_seconds pass 0.
+	if o.hcInterval <= 0 {
+		o.hcInterval = defaultHealthCheckInterval
+	}
 	if o.hcPath == "" {
 		o.hcPath = "/"
 	}
@@ -146,13 +150,15 @@ func New(ctx context.Context, upstreams []string, opts ...Option) (*Proxy, error
 	// health state instead of treating every host as unhealthy for up to hcInterval.
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for host := range hostsHealth {
+	// Range over the slice: the goroutines write to hostsHealth.
+	for _, host := range upstreams {
 		wg.Add(1)
 		go func(h string) {
 			defer wg.Done()
-			alive := probeUpstream(h, p.hcPath)
+			err := probeUpstream(h, p.hcPath)
+			p.logHealth(h, err)
 			mu.Lock()
-			hostsHealth[h] = alive
+			hostsHealth[h] = err == nil
 			mu.Unlock()
 		}(host)
 	}
@@ -161,7 +167,7 @@ func New(ctx context.Context, upstreams []string, opts ...Option) (*Proxy, error
 	p.hosts = hosts
 	p.lb = balancer.New(o.lbStrategy, hostsHealth, o.weights)
 
-	p.startHealthChecks()
+	p.startHealthChecks(hostsHealth)
 
 	return p, nil
 }
@@ -203,36 +209,50 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.hosts[host].ServeHTTP(w, r)
 }
 
-func (p *Proxy) startHealthChecks() {
-	for host := range p.hosts {
-		go p.healthCheck(host)
+func (p *Proxy) startHealthChecks(initial map[string]bool) {
+	for host, healthy := range initial {
+		gauge := 0.0
+		if healthy {
+			gauge = 1
+		}
+		metrics.UpstreamHealth.WithLabelValues(host).Set(gauge)
+		go p.healthCheck(host, healthy)
 	}
 }
 
-func (p *Proxy) healthCheck(hostAddr string) {
+func (p *Proxy) healthCheck(hostAddr string, prevHealthy bool) {
 	ticker := time.NewTicker(p.hcInterval)
 	defer ticker.Stop()
-	prevHealthy := false
 	for {
 		select {
 		case <-p.ctx.Done():
 			return
 		case <-ticker.C:
-			alive := probeUpstream(hostAddr, p.hcPath)
+			err := probeUpstream(hostAddr, p.hcPath)
+			alive := err == nil
 			if hs, ok := p.lb.(balancer.HealthSetter); ok {
 				if alive && !prevHealthy {
 					hs.SetHealthStatus(hostAddr, true)
 					metrics.UpstreamHealth.WithLabelValues(hostAddr).Set(1)
-					p.logger.Debug("upstream healthy", "host", hostAddr)
+					p.logHealth(hostAddr, nil)
 				} else if !alive && prevHealthy {
 					hs.SetHealthStatus(hostAddr, false)
 					metrics.UpstreamHealth.WithLabelValues(hostAddr).Set(0)
-					p.logger.Warn("upstream unhealthy", "host", hostAddr)
+					p.logHealth(hostAddr, err)
 				}
 			}
 			prevHealthy = alive
 		}
 	}
+}
+
+// logHealth reports the first probe result of an upstream and every later change.
+func (p *Proxy) logHealth(host string, err error) {
+	if err != nil {
+		p.logger.Warn("upstream unhealthy", "host", host, "err", err)
+		return
+	}
+	p.logger.Debug("upstream healthy", "host", host)
 }
 
 // injectForwardedHeaders sets X-Forwarded-For, X-Real-IP, and X-Forwarded-Proto
@@ -258,21 +278,27 @@ func injectForwardedHeaders(proxyReq *httputil.ProxyRequest) {
 	proxyReq.In.Header.Set("X-Forwarded-Proto", scheme)
 }
 
-// probeUpstream performs an HTTP GET to path on hostAddr and returns true when
+// probeUpstream performs an HTTP GET to path on hostAddr and returns nil when
 // the response status is below 500. Any 1xx–4xx is treated as healthy (the
 // application is reachable and processing requests). A connection error,
 // timeout, or 5xx means the upstream is unhealthy.
-func probeUpstream(hostAddr, path string) bool {
+func probeUpstream(hostAddr, path string) error {
 	u, err := url.Parse(hostAddr)
-	if err != nil || u.Host == "" {
-		return false
+	if err != nil {
+		return err
+	}
+	if u.Host == "" {
+		return fmt.Errorf("upstream url %q has no host", hostAddr)
 	}
 	u.Path = path
 	resp, err := healthCheckClient.Get(u.String())
 	if err != nil {
-		return false
+		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode < http.StatusInternalServerError
+	if resp.StatusCode >= http.StatusInternalServerError {
+		return fmt.Errorf("health check returned status %d", resp.StatusCode)
+	}
+	return nil
 }
